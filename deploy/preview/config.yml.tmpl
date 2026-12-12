@@ -1,0 +1,120 @@
+# Dujiao-Next 预览实例配置模板（由 setup.py 渲染到 ${DJP_STATE}/config/config.yml，权限 0600）
+# 「__X__」占位符由脚本填入随机值，渲染结果不进仓库。字段含义见仓库根目录 config.yml.example。
+
+app:
+  secret_key: "__APP_SECRET_KEY__"
+  totp_issuer: Dujiao-Next-Preview
+
+server:
+  host: 0.0.0.0
+  port: 18460
+  mode: release
+  # 预览没有反向代理，不信任任何转发头
+  trusted_proxies: []
+
+log:
+  dir: /app/logs
+  filename: app.log
+  max_size_mb: 50
+  max_backups: 3
+  max_age_days: 14
+  compress: true
+
+database:
+  driver: sqlite
+  dsn: /app/db/dujiao.db
+  pool:
+    max_open_conns: 1
+    max_idle_conns: 1
+    conn_max_lifetime_seconds: 0
+    conn_max_idle_time_seconds: 0
+
+jwt:
+  secret: "__JWT_SECRET__"
+  expire_hours: 24
+
+user_jwt:
+  secret: "__USER_JWT_SECRET__"
+  expire_hours: 24
+  remember_me_expire_hours: 168
+
+bootstrap:
+  # 管理员走环境变量 DJ_DEFAULT_ADMIN_USERNAME / DJ_DEFAULT_ADMIN_PASSWORD（secrets/admin.env）
+  default_admin_username: ""
+  default_admin_password: ""
+
+telegram_auth:
+  enabled: false
+
+google_auth:
+  enabled: false
+
+redis:
+  enabled: true
+  host: redis
+  port: 6379
+  password: "__REDIS_PASSWORD__"
+  db: 0
+  prefix: "djp"
+
+queue:
+  enabled: true
+  host: redis
+  port: 6379
+  password: "__REDIS_PASSWORD__"
+  db: 1
+  concurrency: 4
+  queues:
+    default: 10
+    critical: 5
+  upstream_sync_interval: "30m"
+
+upload:
+  max_size: 10485760
+  allowed_types: [image/jpeg, image/png, image/gif, image/webp]
+  allowed_extensions: [.jpg, .jpeg, .png, .gif, .webp]
+  max_width: 4096
+  max_height: 4096
+
+cors:
+  allowed_origins:
+    - "http://127.0.0.1:18460"
+    - "http://localhost:18460"
+  allowed_methods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+  allowed_headers: [Content-Type, Content-Length, Accept-Encoding, Authorization, Cache-Control, X-Requested-With, X-CSRF-Token]
+  allow_credentials: true
+  max_age: 600
+
+security:
+  admin_api_rate_limit:
+    window_seconds: 60
+    max_requests: 300
+  login_rate_limit:
+    window_seconds: 300
+    max_attempts: 5
+    block_seconds: 900
+  password_policy:
+    min_length: 8
+    require_upper: true
+    require_lower: true
+    require_number: true
+    require_special: false
+
+# 预览不发信：订单卡密在订单详情页查看
+email:
+  enabled: false
+
+order:
+  payment_expire_minutes: 15
+  max_refund_days: 30
+
+reseller:
+  enabled: false
+  main_hosts: [localhost, 127.0.0.1, "::1"]
+  trusted_forwarded_host: false
+  subdomain_base: ""
+  self_apply_enabled: false
+  settlement_confirm_days: 7
+
+web:
+  admin_path: "/dj-admin-preview"

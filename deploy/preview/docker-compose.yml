@@ -1,0 +1,117 @@
+# Dujiao-Next 隔离预览（不上线）
+#
+# 按官方「Docker Compose 方案 A：SQLite + Redis」部署，另加一个与主站同款的 epusdt v2
+# 沙箱网关（与生产 great-router-epusdt 同一镜像摘要，但数据、商户密钥、钱包全部独立）。
+#
+# 隔离措施：
+#   - 端口只绑 127.0.0.1（18460 商城、18461 沙箱网关），不接公网 Nginx / DNS。
+#   - preview 网络关闭 IP 伪装（enable_ip_masquerade=false）：容器出不了网，
+#     无法连到生产收款网关 pay.great-router.com，也连不到任何链上 RPC。
+#   - 运行数据和密钥都在 ${DJP_STATE}（默认 /var/lib/dujiao-shop-preview，0700），不进仓库。
+#
+# epusdt-sandbox 共享 shop 的网络命名空间：这样 http://127.0.0.1:18461（网关）和
+# http://127.0.0.1:18460（商城）在宿主机浏览器和两个容器内部指向同一处，
+# gateway_url / return_url 只需填一套地址。
+#
+# notify_url 例外：epusdt 下单时用 ValidatePublicHTTPURL 拒绝回环 / 私网 / 非全局单播地址
+# （防 SSRF），所以 preview 网络用 198.18.0.0/15（RFC 2544 测试网段，Go 不视为私网），
+# 回调地址固定为 http://198.18.46.10:18460/api/v1/payments/callback。该网段宿主机上无其他路由。
+#
+# 启停见 deploy/preview/README.md；不要直接在这里写密钥。
+
+name: dujiao-shop-preview
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: dujiao-preview-redis
+    restart: unless-stopped
+    # 用 sh -c 从 env_file 读口令（不出现在 docker inspect 的命令参数里），因此直接以 redis 用户运行
+    user: "999:1000"
+    env_file: ${DJP_STATE:-/var/lib/dujiao-shop-preview}/secrets/redis.env
+    command: ["sh", "-c", 'exec redis-server --dir /data --appendonly yes --requirepass "$$REDIS_PASSWORD"']
+    volumes:
+      - ${DJP_STATE:-/var/lib/dujiao-shop-preview}/redis:/data
+    healthcheck:
+      test: ["CMD-SHELL", 'redis-cli -a "$$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG']
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    logging: *logging
+    networks:
+      - preview
+
+  shop:
+    image: dujiaonext/dujiao-next:v1.6.1@sha256:dd10d5de363b6cbd8a9fea93ea52bc5392f611e4161e67f29e860b1bd812aacf
+    container_name: dujiao-preview-shop
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+    # DJ_DEFAULT_ADMIN_USERNAME / DJ_DEFAULT_ADMIN_PASSWORD，仅首次初始化时生效
+    env_file: ${DJP_STATE:-/var/lib/dujiao-shop-preview}/secrets/admin.env
+    ports:
+      - "127.0.0.1:18460:18460"   # 商城（前台 / 与后台 web.admin_path）
+      - "127.0.0.1:18461:18461"   # epusdt 沙箱网关（epusdt-sandbox 共用本容器网络）
+    volumes:
+      - ${DJP_STATE:-/var/lib/dujiao-shop-preview}/config/config.yml:/app/config.yml:ro
+      - ${DJP_STATE:-/var/lib/dujiao-shop-preview}/db:/app/db
+      - ${DJP_STATE:-/var/lib/dujiao-shop-preview}/uploads:/app/uploads
+      - ${DJP_STATE:-/var/lib/dujiao-shop-preview}/logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:18460/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    logging: *logging
+    networks:
+      preview:
+        ipv4_address: 198.18.46.10
+
+  epusdt-sandbox:
+    # 与生产 great-router-epusdt 相同的镜像摘要（GMWalletApp epusdt v2.0.0）
+    image: gmwallet/epusdt@sha256:da7e3c6c01e5a414c1e172ef762c71c0b8a15af55d97e0ed480ccf99953c0d80
+    container_name: dujiao-preview-epusdt-sandbox
+    restart: unless-stopped
+    network_mode: "service:shop"
+    environment:
+      EPUSDT_CONFIG: /data/.env
+      TZ: Asia/Shanghai
+    volumes:
+      - ${DJP_STATE:-/var/lib/dujiao-shop-preview}/epusdt:/data
+    depends_on:
+      shop:
+        condition: service_healthy
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 256m
+    logging: *logging
+
+networks:
+  preview:
+    name: dujiao-shop-preview
+    driver: bridge
+    driver_opts:
+      # 不做 SNAT：容器无法访问外网（含生产收款网关），宿主机回环端口映射照常工作
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+    ipam:
+      config:
+        - subnet: 198.18.46.0/24
+          gateway: 198.18.46.1
