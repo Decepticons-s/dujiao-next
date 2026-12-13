@@ -11,6 +11,7 @@
                                                按 dujiao-next 的 GMPay 签名直接向沙箱下单，验证协议兼容（不支付）
   python3 -I deploy/preview/setup.py e2e       下单 -> 生成 USDT 支付 -> 伪造回调被拒 -> 模拟链上到账
                                                -> epusdt 发真实签名回调 -> 自动发卡，逐项打印 PASS/FAIL
+  python3 -I deploy/preview/setup.py abnormal  异常场景：签名错误、金额不符、重复回调、重复付款、超时未付
   python3 -I deploy/preview/setup.py status    容器、端口和隔离状态
   python3 -I deploy/preview/setup.py down      停止并删除容器（保留状态目录）
 
@@ -21,8 +22,10 @@
     worker 向 dujiao-next 发送真实的 HMAC-SHA256 签名回调；不涉及任何链上资金。
 """
 import base64
+import concurrent.futures
 import json
 import os
+import re
 import secrets
 import sqlite3
 import string
@@ -567,6 +570,237 @@ def cmd_e2e():
         sys.exit(1)
 
 
+# ---------------------------------------------------------------- abnormal cases
+APP_LOG = os.path.join(STATE, "logs", "app.log")
+
+
+def log_mark():
+    return os.path.getsize(APP_LOG) if os.path.exists(APP_LOG) else 0
+
+
+def reject_reasons(mark):
+    """mark 之后 dujiao-next 记录的回调拒绝原因（用来确认是因为预期的那一项被拒）。"""
+    with open(APP_LOG, "rb") as f:
+        f.seek(mark)
+        lines = f.read().decode(errors="replace").splitlines()
+    out = []
+    for line in lines:
+        if "callback_handle_failed" in line:
+            try:
+                out.append(json.loads(line)["error"])
+            except (ValueError, KeyError):
+                out.append(line[:200])
+    return out
+
+
+def card_stats(tok, product_id):
+    st, r = dj("GET", "/card-secrets/stats?product_id=%s" % product_id, None, tok)
+    d = ok_data(st, r, "card stats")
+    return {k: d.get(k, 0) for k in ("available", "reserved", "used")}
+
+
+def order_of(tok, order_no):
+    st, r = dj("GET", "/orders?page=1&page_size=100", None, tok)
+    return next(o for o in list_items(ok_data(st, r, "list orders")) if o.get("order_no") == order_no)
+
+
+def payments_of(tok, order_no):
+    st, r = dj("GET", "/payments?page=1&page_size=100", None, tok)
+    rows = [p for p in list_items(ok_data(st, r, "list payments")) if p.get("order_no") == order_no]
+    return sorted(rows, key=lambda p: p["id"])
+
+
+def pay_trade_id(data):
+    url = data.get("pay_url") or (data.get("payment") or {}).get("pay_url") or ""
+    if not url.startswith(GATEWAY + "/pay/checkout-counter/"):
+        die("unexpected pay_url / payment_error: %s %s" % (url, data.get("payment_error")))
+    return url.rstrip("/").rsplit("/", 1)[-1]
+
+
+def place_order(seed, guest, channel_id):
+    st, r = http("POST", SHOP + "/api/v1/guest/orders/create-and-pay", {
+        "email": guest["email"], "order_password": guest["order_password"],
+        "items": [{"product_id": seed["product_id"], "sku_id": seed["sku_id"], "quantity": 1}],
+        "channel_id": channel_id})
+    data = ok_data(st, r, "guest create-and-pay")
+    return (data.get("order") or {}).get("order_no") or data.get("order_no"), pay_trade_id(data)
+
+
+def sandbox_row(trade_id):
+    rows = ep_db("SELECT order_id, amount, actual_amount, receive_address, status, callback_confirm, callback_num "
+                 "FROM orders WHERE trade_id=?", (trade_id,))
+    keys = ("order_id", "amount", "actual_amount", "receive_address", "status", "callback_confirm", "callback_num")
+    return dict(zip(keys, rows[0]))
+
+
+def signed_callback(merchant, trade_id, **override):
+    """按沙箱订单构造回调并用沙箱商户密钥签名；override 在签名前生效（即“签名正确但内容不对”）。"""
+    row = sandbox_row(trade_id)
+    cb = {"pid": merchant["pid"], "trade_id": trade_id, "order_id": row["order_id"], "amount": float(row["amount"]),
+          "actual_amount": float(row["actual_amount"]), "receive_address": row["receive_address"], "token": "USDT",
+          "block_transaction_id": "SANDBOX-REPLAY-" + trade_id, "status": 2}
+    cb.update(override)
+    cb["signature"] = gmpay_sign(cb, merchant["secret_key"])
+    return cb
+
+
+def post_callback(body):
+    return http("POST", SHOP + "/api/v1/payments/callback", body, raw=True)[1].strip()
+
+
+def simulate_paid(trade_id):
+    return ep_db("UPDATE orders SET status=2, block_transaction_id=?, callback_confirm=2, callback_num=0, "
+                 "updated_at=datetime('now','-1 minute') WHERE trade_id=? AND status=1",
+                 ("SANDBOX-SIMULATED-" + trade_id, trade_id))
+
+
+def set_expire_minutes(tok, minutes):
+    st, r = dj("PUT", "/settings", {"key": "order_config", "value": {"payment_expire_minutes": minutes}}, tok)
+    ok_data(st, r, "set payment_expire_minutes")
+
+
+def cmd_abnormal():
+    """异常场景：回调签名错误、金额不符、重复回调、重复付款、超时未付。都要求不发卡、不重复发卡。"""
+    cmd_seed()  # 卡密不足时补货
+    seed = load_json("seed.json")
+    guest = load_json("guest-test.json")
+    merchant = load_json("epusdt-merchant.json")
+    pid = seed["product_id"]
+    gh = guest_auth(guest["email"], guest["order_password"])
+    tok = dj_admin_token()
+    trc20, bep20 = seed["channel_ids"][0], seed["channel_ids"][1]
+
+    def cards_in_guest_view(order_no):
+        st, r = http("GET", SHOP + "/api/v1/guest/orders/" + order_no, headers=gh)
+        return sorted(set(re.findall(r"PREVIEW-TEST-[0-9A-F]{8}", json.dumps(ok_data(st, r, "guest order")))))
+
+    def untouched(label, order_no, baseline):
+        o, now, cards = order_of(tok, order_no), card_stats(tok, pid), cards_in_guest_view(order_no)
+        check(label + ": order still pending, no card delivered",
+              o["status"] == "pending_payment" and now == baseline and not cards,
+              "status=%s cards=%s" % (o["status"], now))
+
+    # ---- 1) 签名错误
+    print("\n== 1. bad signature ==")
+    order_no, trade_id = place_order(seed, guest, trc20)
+    base = card_stats(tok, pid)
+    print("order %s reserved stock: %s" % (order_no, base))
+    good = signed_callback(merchant, trade_id)
+    cases = [
+        ("signed with wrong key", dict(good, signature=gmpay_sign(good, "wrong-" + secrets.token_hex(8)))),
+        ("random signature", dict(good, signature=secrets.token_hex(32))),
+        ("empty signature", dict(good, signature="")),
+        ("amount edited after signing", dict(good, amount=0.01)),
+        ("status edited after signing", dict(signed_callback(merchant, trade_id, status=1), status=2)),
+    ]
+    for name, body in cases:
+        mark = log_mark()
+        resp = post_callback(body)
+        why = reject_reasons(mark)
+        check("%s -> rejected" % name, resp == "fail" and any("signature" in w for w in why),
+              "resp=%s reason=%s" % (resp, why[-1].rsplit(": ", 1)[-1] if why else "?"))
+    untouched("after bad signatures", order_no, base)
+
+    # ---- 2) 金额不符 / 状态不是“已支付”（签名本身正确）
+    print("\n== 2. amount mismatch (validly signed) ==")
+    for name, override, expect in [
+        ("amount 9.99 (underpay)", {"amount": 9.99}, "amount mismatch"),
+        ("amount 0.01", {"amount": 0.01}, "amount mismatch"),
+        ("amount 100 (overpay)", {"amount": 100.0}, "amount mismatch"),
+        ("amount 0", {"amount": 0.0}, "amount mismatch"),
+        ("status=1 (not paid)", {"status": 1}, "status=1"),
+        ("status=3 (expired)", {"status": 3}, "status=3"),
+    ]:
+        mark = log_mark()
+        resp = post_callback(signed_callback(merchant, trade_id, **override))
+        why = reject_reasons(mark)
+        check("%s -> rejected" % name, resp == "fail" and any(expect in w for w in why),
+              "resp=%s reason=%s" % (resp, why[-1].rsplit(": ", 1)[-1] if why else "?"))
+    untouched("after mismatched amounts", order_no, base)
+
+    # ---- 3) 重复回调：同一条正确回调并发 20 次（首次到账就撞在一起），完成后再由 epusdt 重发
+    print("\n== 3. duplicate callbacks ==")
+    body = signed_callback(merchant, trade_id)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+        replies = list(pool.map(post_callback, [body] * 20))
+    time.sleep(5)
+    after = card_stats(tok, pid)
+    first_cards = cards_in_guest_view(order_no)
+    check("20 concurrent identical callbacks -> exactly one card delivered",
+          after["used"] == base["used"] + 1 and len(first_cards) == 1 and order_of(tok, order_no)["status"] == "completed",
+          "replies ok=%d fail=%d cards used %d->%d" % (replies.count("ok"), replies.count("fail"), base["used"], after["used"]))
+    for _ in range(3):
+        post_callback(body)
+    check("3 more replays after completion -> same single card",
+          card_stats(tok, pid) == after and cards_in_guest_view(order_no) == first_cards, card_stats(tok, pid))
+    # epusdt 自己的“重发回调”：先让沙箱订单变成已支付（它会发一次），再从后台手动重发一次
+    simulate_paid(trade_id)
+    wait_until(lambda: sandbox_row(trade_id)["callback_confirm"] == 1, 90, "epusdt callback ack")
+    etok = ep_login()
+    try:
+        st, r = ep("POST", "/orders/%s/resend-callback" % trade_id, {}, etok)
+    finally:
+        ep("POST", "/auth/logout", {}, etok)
+    time.sleep(8)
+    check("epusdt worker + admin resend-callback -> still one card",
+          st == 200 and card_stats(tok, pid) == after and cards_in_guest_view(order_no) == first_cards,
+          "resend HTTP %s cards=%s" % (st, card_stats(tok, pid)))
+    check("order has exactly one successful payment record",
+          [p["status"] for p in payments_of(tok, order_no)] == ["success"])
+
+    # ---- 4) 同一订单付了两次（先选 TRC20，又换 BEP20，两笔都到账）
+    print("\n== 4. paid twice (TRC20 and BEP20) ==")
+    order_no, t1 = place_order(seed, guest, trc20)
+    st, r = http("POST", SHOP + "/api/v1/guest/payments", {"order_no": order_no, "channel_id": bep20}, gh)
+    t2 = pay_trade_id(ok_data(st, r, "second payment"))
+    base = card_stats(tok, pid)
+    r1 = post_callback(signed_callback(merchant, t2))
+    time.sleep(5)
+    r2 = post_callback(signed_callback(merchant, t1))
+    time.sleep(5)
+    after = card_stats(tok, pid)
+    pays = payments_of(tok, order_no)
+    codes = [p.get("exception_code") or "-" for p in pays]
+    check("two successful payments -> exactly one card",
+          after["used"] == base["used"] + 1 and len(cards_in_guest_view(order_no)) == 1,
+          "replies=%s,%s cards used %d->%d" % (r1, r2, base["used"], after["used"]))
+    check("the extra payment is flagged for manual refund",
+          [p["status"] for p in pays] == ["success", "success"] and sum(c != "-" for c in codes) == 1,
+          "exception_code=%s" % codes)
+
+    # ---- 5) 超时未付：临时把付款超时改成 1 分钟，结束后恢复
+    print("\n== 5. order timeout ==")
+    st, r = dj("GET", "/settings?key=order_config", None, tok)
+    original = (ok_data(st, r, "order_config") or {}).get("payment_expire_minutes") or 15
+    base = card_stats(tok, pid)
+    try:
+        set_expire_minutes(tok, 1)
+        order_no, trade_id = place_order(seed, guest, trc20)
+    finally:
+        set_expire_minutes(tok, original)
+    check("pending order reserves one card",
+          card_stats(tok, pid)["reserved"] == base["reserved"] + 1, card_stats(tok, pid))
+    wait_until(lambda: order_of(tok, order_no)["status"] == "canceled", 150, "order timeout cancel", 5)
+    check("unpaid order canceled on timeout, reserved card released",
+          card_stats(tok, pid) == base and not cards_in_guest_view(order_no), card_stats(tok, pid))
+    # 迟到付款：epusdt 订单有效期仍是 15 分钟，此时“链上到账”并回调
+    check("late chain payment simulated on gateway", simulate_paid(trade_id) == 1)
+    wait_until(lambda: sandbox_row(trade_id)["callback_confirm"] == 1, 90, "late callback ack")
+    time.sleep(5)
+    pays = payments_of(tok, order_no)
+    check("late payment -> order stays canceled, no card",
+          order_of(tok, order_no)["status"] == "canceled" and card_stats(tok, pid) == base
+          and not cards_in_guest_view(order_no), "status=%s cards=%s" % (order_of(tok, order_no)["status"], card_stats(tok, pid)))
+    check("late payment is recorded and flagged for manual handling",
+          len(pays) == 1 and pays[0]["status"] == "success" and bool(pays[0].get("exception_code")),
+          "status=%s exception_code=%s" % (pays[0]["status"], pays[0].get("exception_code")))
+
+    passed = sum(1 for _, ok in RESULTS if ok)
+    print("SUMMARY: %d passed, %d failed" % (passed, len(RESULTS) - passed))
+    if passed != len(RESULTS):
+        sys.exit(1)
+
+
 def cmd_status():
     subprocess.run(["docker", "ps", "--filter", "name=dujiao-preview-", "--format",
                     "table {{.Names}}\t{{.Status}}\t{{.Ports}}"])
@@ -577,7 +811,8 @@ def cmd_status():
 
 
 COMMANDS = {"init": cmd_init, "up": cmd_up, "down": cmd_down, "sandbox": cmd_sandbox,
-            "seed": cmd_seed, "channels": cmd_channels, "gateway-check": cmd_gateway_check, "e2e": cmd_e2e, "status": cmd_status}
+            "seed": cmd_seed, "channels": cmd_channels, "gateway-check": cmd_gateway_check, "e2e": cmd_e2e,
+            "abnormal": cmd_abnormal, "status": cmd_status}
 
 if __name__ == "__main__":
     if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:

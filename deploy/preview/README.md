@@ -38,10 +38,21 @@ python3 -I deploy/preview/setup.py gateway-check  # 按 dujiao-next 的签名直
 # —— 超级管理员本人在后台「支付管理 → 支付渠道」阅读并键入「合规使用声明」——
 python3 -I deploy/preview/setup.py channels       # epusdt 渠道：USDT（TRC20）、USDT（BEP20 / BSC）
 python3 -I deploy/preview/setup.py e2e            # 下单 → USDT 支付 → 伪造回调被拒 → 模拟到账 → 自动发卡
+python3 -I deploy/preview/setup.py abnormal       # 签名错误 / 金额不符 / 重复回调 / 重复付款 / 超时未付
 python3 -I deploy/preview/setup.py status
 ```
 
 合规声明是运营者本人的法律承诺，脚本只检查状态，不代为确认。
+
+`abnormal` 会临时把订单付款超时改成 1 分钟（结束后改回原值，约需 3 分钟），并消耗 2 张测试卡密；
+卡密不足时自动补货。
+
+## 需要知道的行为（`abnormal` 实测，dujiao-next v1.6.1）
+
+- 签名错误、金额不符、状态不是已支付的回调一律回 `fail`，订单不变、不发卡。
+- 同一回调并发 20 次只发 1 张卡。
+- 超时取消后才到账、或同一订单付了两次：支付记录仍显示「成功」但不再发卡，异常标记
+  （`exception_code`）只在**支付详情 / 订单详情**里可见，列表页没有提示，需要人工退款或补发。
 
 ## 清理
 
